@@ -9,6 +9,7 @@ Set of scripts for maintaining external MEWAC hard drives. General order is:
 - `plot_disk_usage.py` - Visualize free/used space across all drives as a bar chart.
 - `archive_disk.sh` - Master driver: runs spotlight, hashing, and HTML generation in one shot.
 - `combine_html.py` - Combine all `html_*.html` files into a single master search index.
+- `search_for_dups.py` - Find files with identical hashes across two `hashes_*.txt` files.
 
 ## Python environment
 
@@ -69,6 +70,8 @@ Errors and failed files are logged to `hash_errors.log`. This should generally b
 ### Resume Support
 
 If the output file already exists from a previous run, the script parses it to find already-hashed files and skips them. This allows interrupted runs to be resumed without re-hashing completed files.
+
+A file is considered already hashed only if both its path and its size match the entry in the output file. Files whose size has changed are re-hashed and their old entry is replaced; entries for files deleted from disk are removed. A file modified in place without changing size is **not** detected. Legacy MD5-format output files are matched on path only.
 
 ### Examples
 
@@ -296,7 +299,7 @@ python3 plot_disk_usage.py ~/archives --out ~/Desktop/disk_report.png
 
 ## archive_disk.sh
 
-A master driver script that runs the full archive pipeline for a single volume in one shot: disables Spotlight, hashes all files, and builds the HTML tree viewer.
+A master driver script that runs the full archive pipeline for a single volume in one shot: disables Spotlight, hashes all files, builds the HTML tree viewer and disk usage chart, and rebuilds the combined search index.
 
 ### Usage
 
@@ -315,12 +318,15 @@ A master driver script that runs the full archive pipeline for a single volume i
 1. Runs `turn_off_spotlight.sh` on the volume (will prompt for sudo password).
 2. Runs `parallel_hash.sh`, producing `hashes_DISK.txt`, `tree_DISK.txt`, and `disk_DISK.txt`.
 3. Runs `tree_to_html.py` on the resulting tree file, producing `html_DISK.html`.
+4. Runs `plot_disk_usage.py` on the output directory, producing `all_disk_usage.png` (skipped if it fails).
+5. Runs `combine_html.py` on the output directory, rebuilding `html_ALL.html` from every `html_*.html` there.
 
 ### Examples
 
 ```bash
 ./archive_disk.sh /Volumes/CPT01
 ./archive_disk.sh /Volumes/CPT01 --outdir ~/archives --jobs 8
+./archive_disk.sh /Volumes/CPT01 --outdir ~/OneDrive\ -\ The\ Pennsylvania\ State\ University/Drives/
 ```
 
 ## sync_and_verify.sh
@@ -362,4 +368,54 @@ A Bash script that copies a source directory to a destination with `rsync`, then
 
 ```bash
 ./sync_and_verify.sh /Volumes/3KM_DOWNSCALING/jpan/ /Volumes/ERASED
+```
+
+## search_for_dups.py
+
+A Python script that compares two hash files produced by `parallel_hash.sh` and reports every file whose hash appears in both, i.e. files duplicated across the two disks.
+
+### Usage
+
+```bash
+python3 search_for_dups.py hashes_AAAAA.txt hashes_BBBBB.txt [--out OUTFILE]
+```
+
+| Argument | Default | Description |
+|---|---|---|
+| `hashes_AAAAA.txt` | | First hash file produced by `parallel_hash.sh` |
+| `hashes_BBBBB.txt` | | Second hash file produced by `parallel_hash.sh` |
+| `--out` | stdout | Write the report to this file instead of printing it |
+
+### Dependencies
+
+- Python 3 — standard on macOS
+
+### Output
+
+One block per shared hash, largest files first. Each block lists every matching path on both disks (labeled with the disk name taken from the `hashes_<name>.txt` filename) and its modified date:
+
+```
+aaaa1111bbbb2222  (5.0M)
+  DISK1  /Volumes/DISK1/data/run 1.nc  [2025-01-01 10:00:00]
+  DISK2  /Volumes/DISK2/backup/copy.nc  [2025-02-01 10:00:00]
+  DISK2  /Volumes/DISK2/backup/run 1.nc  [2025-01-01 10:00:00]
+```
+
+The report ends with a summary: files hashed on each disk, how many have a match on the other disk, the number of unique shared hashes, and the total size of the matched files on the second disk.
+
+### Notes
+
+- Reads both the current `<hash>  path | size: ... | modified: ...` format and the legacy `MD5 (path) = <hash> | ...` format.
+- Both hash files must be made with the same hash tool. If the hash lengths differ (e.g. `xxhsum` vs `md5`), the script warns that nothing can match.
+- Lines that cannot be parsed are skipped and counted in a warning on stderr.
+- Only files larger than 1 KB are hashed by `parallel_hash.sh`, so smaller duplicates will not appear.
+
+### Examples
+
+```bash
+# Print duplicates between two disks
+python3 search_for_dups.py /Volumes/Backup/hashes/hashes_CPT01.txt /Volumes/Backup/hashes/hashes_CPT02.txt
+
+# Save the report to a file
+python3 search_for_dups.py hashes_CPT01.txt hashes_CPT02.txt --out dups_CPT01_CPT02.txt
 ```

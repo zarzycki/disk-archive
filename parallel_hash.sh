@@ -49,9 +49,10 @@ done
 
 # --- Figure out total files ---
 
-# Sorted so ALL_FILES_TMP can be used with comm (which requires sorted inputs)
+# Each line is "path<TAB>size" so a file whose size has changed since the last run
+# is treated as new. Sorted so ALL_FILES_TMP can be used with comm (which requires sorted inputs)
 ALL_FILES_TMP=$(mktemp)
-find "$DIR" \( -path '*/.*' -prune \) -o -type f -size +1k -print | sort > "$ALL_FILES_TMP"
+find "$DIR" \( -path '*/.*' -prune \) -o -type f -size +1k -print0 | xargs -0 stat -f '%N%t%z' | sort > "$ALL_FILES_TMP"
 TOTAL=$(wc -l < "$ALL_FILES_TMP" | tr -d ' ')
 echo "Total files: $TOTAL"
 
@@ -97,36 +98,51 @@ fi
 
 # --- Build list of already hashed files ---
 HASHED_TMP=$(mktemp)
+# What HASHED_TMP is compared against: "path<TAB>size" normally, path only for legacy MD5 files
+COMPARE_TMP="$ALL_FILES_TMP"
+MD5_FORMAT=false
+
+# awk helper: turn an output line "<hash>  <path> | size: <N> bytes | modified: ..." into "path<TAB>size".
+# The " | size: ... | modified: ..." suffix is matched anchored to end of line (not $2) to handle
+# filenames with spaces or even " | size: " in them.
+ENTRY_KEY_AWK='function entry_key(line,   path, size) {
+  path = line; sub(/^[^ ]+  /, "", path)
+  if (match(path, / \| size: [^ ]* bytes \| modified: [^|]*$/)) {
+    size = substr(path, RSTART + 9); sub(/ .*$/, "", size)
+    path = substr(path, 1, RSTART - 1)
+  }
+  return path "\t" size
+}'
 
 if [[ -f "$OUTFILE" ]]; then
   echo "Hash file exists: $OUTFILE. Loading already-hashed files to skip..."
-  MD5_FORMAT=false
   if grep -q '^MD5 (' "$OUTFILE"; then
     MD5_FORMAT=true
-    echo "Warning: $OUTFILE is in legacy MD5 format. Stale entry removal will be skipped. Re-run from scratch to migrate to xxhsum." >&2
+    echo "Warning: $OUTFILE is in legacy MD5 format. Matching on path only (size changes not detected) and stale entry removal will be skipped. Re-run from scratch to migrate to xxhsum." >&2
     grep '^MD5 (' "$OUTFILE" | sed -E 's/^MD5 \((.+)\) =.*/\1/' >> "$HASHED_TMP"
+    COMPARE_TMP=$(mktemp)
+    awk '{sub(/\t[^\t]*$/, ""); print}' "$ALL_FILES_TMP" | sort -u > "$COMPARE_TMP"
   else
-    # Extract path using " | size: " as delimiter to handle filenames with spaces
-    sed 's/^[^ ]*  //; s/ | size: .*$//' "$OUTFILE" >> "$HASHED_TMP"
+    awk "$ENTRY_KEY_AWK"' { print entry_key($0) }' "$OUTFILE" >> "$HASHED_TMP"
   fi
   sort -u "$HASHED_TMP" -o "$HASHED_TMP"
-  echo "$(wc -l < "$HASHED_TMP") file(s) already hashed — will be skipped."
+  echo "$(wc -l < "$HASHED_TMP") file(s) already hashed."
 
   # Remove stale entries: files recorded in a previous run but since deleted from disk
-  # comm -23: keep only lines unique to HASHED_TMP (i.e., not on disk anymore)
+  # or changed size (they get re-hashed below)
+  # comm -23: keep only lines unique to HASHED_TMP (i.e., not on disk anymore at that size)
   STALE_TMP=$(mktemp)
-  comm -23 "$HASHED_TMP" "$ALL_FILES_TMP" > "$STALE_TMP"
+  comm -23 "$HASHED_TMP" "$COMPARE_TMP" > "$STALE_TMP"
   STALE_COUNT=$(wc -l < "$STALE_TMP" | tr -d ' ')
   if [[ "$STALE_COUNT" -gt 0 ]]; then
     if [[ "$MD5_FORMAT" == true ]]; then
       echo "Warning: $STALE_COUNT stale entry/entries detected but removal skipped for legacy MD5-format file." >&2
     else
-      echo "$STALE_COUNT stale entry/entries found (deleted from disk) — removing from $OUTFILE..."
-      cat "$STALE_TMP"
+      echo "$STALE_COUNT stale entry/entries found (deleted from disk or size changed) — removing from $OUTFILE..."
+      tr '\t' ' ' < "$STALE_TMP" | sed 's/ \([^ ]*\)$/ (size: \1)/'
       # Use a temp file beside OUTFILE to avoid cross-filesystem mv failures (e.g. OneDrive)
       CLEANED=$(mktemp "$(dirname "$OUTFILE")/.cleaned.XXXXXX")
-      # Extract full path via delimiter (not $2) to handle filenames with spaces
-      awk 'NR==FNR{stale[$0]=1; next} {path=$0; sub(/^[^ ]+  /, "", path); sub(/ \| size: .*$/, "", path); if (!(path in stale)) print}' "$STALE_TMP" "$OUTFILE" > "$CLEANED"
+      awk "$ENTRY_KEY_AWK"' NR==FNR {stale[$0]=1; next} !(entry_key($0) in stale)' "$STALE_TMP" "$OUTFILE" > "$CLEANED"
       mv "$CLEANED" "$OUTFILE" || { echo "Error: failed to update $OUTFILE" >&2; rm -f "$CLEANED"; }
     fi
   else
@@ -138,9 +154,15 @@ else
 fi
 
 # --- Compute files to hash this run ---
-# comm -23: keep only lines unique to ALL_FILES_TMP (i.e., not yet hashed)
+# comm -23: keep only lines unique to COMPARE_TMP (i.e., new, or size changed since last hash)
 TO_HASH_TMP=$(mktemp)
-comm -23 "$ALL_FILES_TMP" "$HASHED_TMP" > "$TO_HASH_TMP"
+if [[ "$MD5_FORMAT" == true ]]; then
+  comm -23 "$COMPARE_TMP" "$HASHED_TMP" > "$TO_HASH_TMP"
+  rm -f "$COMPARE_TMP"
+else
+  # Drop the trailing "<TAB>size" so only the path is passed to the workers
+  comm -23 "$COMPARE_TMP" "$HASHED_TMP" | awk '{sub(/\t[^\t]*$/, ""); print}' > "$TO_HASH_TMP"
+fi
 rm -f "$ALL_FILES_TMP" "$HASHED_TMP"
 TO_HASH_COUNT=$(wc -l < "$TO_HASH_TMP" | tr -d ' ')
 SKIP_COUNT=$(( TOTAL - TO_HASH_COUNT ))
